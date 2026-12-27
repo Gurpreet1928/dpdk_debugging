@@ -1,0 +1,189 @@
+Here are the commands grouped by what you're checking, with what a healthy result looks like. Replace <BDF> with your PCI address (e.g. 0000:04:00.0), <pid> with the DPDK process, and 2 with one of your isolated cores. Some tool options vary by DPDK release, so -h is your friend.
+
+Quick reference: where each setting lives
+Setting	Where to check
+Kernel boot params (isolcpus, iommu, hugepages)	/proc/cmdline
+Isolated cores	/sys/devices/system/cpu/isolated
+nohz_full cores	/sys/devices/system/cpu/nohz_full
+Hugepage counts	/proc/meminfo, /sys/kernel/mm/hugepages/
+Per-NUMA hugepages	/sys/devices/system/node/node*/hugepages/
+Hugepage mount	/proc/mounts (usually /dev/hugepages)
+IOMMU active	dmesg, /sys/kernel/iommu_groups/
+VFIO limits	/sys/module/vfio_iommu_type1/parameters/
+NIC NUMA node and local cores	/sys/bus/pci/devices/<BDF>/numa_node, local_cpulist
+Driver binding	dpdk-devbind.py --status
+IRQ placement	/proc/interrupts, /proc/irq/*/smp_affinity_list
+Kernel build options	/boot/config-$(uname -r)
+1. Hugepages
+bash
+grep -i huge /proc/meminfo                 # Hugepagesize, HugePages_Total/Free/Rsvd
+cat /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
+cat /sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages
+# per NUMA node (important on dual socket):
+cat /sys/devices/system/node/node*/hugepages/hugepages-2048kB/nr_hugepages
+cat /sys/devices/system/node/node*/hugepages/hugepages-2048kB/free_hugepages
+
+mount | grep hugetlbfs                     # where it's mounted (default /dev/hugepages)
+ls -l /dev/hugepages                       # DPDK's rtemap_* files appear here while an app runs
+./usertools/dpdk-hugepages.py -s           # DPDK's own summary (also --reserve, --mount, --unmount, --clear)
+grep -o 'pse\|pdpe1gb' /proc/cpuinfo | sort -u   # pse = 2M pages, pdpe1gb = 1G pages supported
+DPDK's own runtime files: /var/run/dpdk/<file-prefix>/ (or $XDG_RUNTIME_DIR/dpdk/ for non-root). Leftovers there after a crash can block a restart, and two apps need distinct --file-prefix values.
+Hugepage use by your process: grep -i huge /proc/<pid>/smaps_rollup, and numastat -p <pid> to see which NUMA node it landed on.
+Healthy: free pages are available on the node where your NIC lives.
+1 GB pages generally must be reserved at boot (default_hugepagesz=1G hugepagesz=1G hugepages=N in /proc/cmdline).
+2. NUMA
+bash
+numactl -H                         # nodes, CPUs per node, memory per node, distances
+numactl --show
+numastat                           # numa_hit / numa_miss / other_node per node
+numastat -m                        # meminfo per node
+numastat -p <pid>                  # where this process's memory is
+lscpu | grep -i -E 'numa|socket|thread'
+lscpu -e                           # CPU, core, socket, node mapping
+lstopo-no-graphics                 # hwloc: sockets, caches, PCI devices, NICs
+./usertools/cpu_layout.py          # DPDK's core/socket layout view
+
+cat /sys/bus/pci/devices/<BDF>/numa_node        # -1 means unknown
+cat /sys/bus/pci/devices/<BDF>/local_cpulist    # cores local to the NIC
+Healthy: your worker cores, mempools and the NIC are all on the same node, and numa_miss and other_node don't climb during traffic.
+Check: watch -n1 numastat while running traffic. Rising numa_miss means a mempool or ring is on the wrong socket.
+3. CPU isolation and jitter
+bash
+cat /proc/cmdline                              # isolcpus= nohz_full= rcu_nocbs= irqaffinity=
+cat /sys/devices/system/cpu/isolated
+cat /sys/devices/system/cpu/nohz_full
+cat /sys/devices/system/cpu/online
+cat /sys/devices/system/cpu/smt/active         # SMT on/off
+cat /sys/devices/system/cpu/cpu2/topology/thread_siblings_list   # sibling hyperthread
+
+# what is running on isolated core 2:
+ps -eLo pid,tid,psr,comm | awk '$3==2'
+taskset -cp <pid>                              # affinity of a process
+ps -T -p <pid> -o tid,psr,comm                 # DPDK lcore threads and their cores
+mpstat -P ALL 1                                # per-core utilization
+pidstat -w -t -p <pid> 1                       # context switches per thread
+
+# interrupts landing on isolated cores:
+cat /proc/interrupts
+for i in /proc/irq/*/smp_affinity_list; do echo "$i: $(cat $i)"; done
+cat /proc/irq/default_smp_affinity
+systemctl status irqbalance                    # often should be stopped or told to skip your cores
+cat /proc/softirqs
+
+# frequency and power states:
+cpupower frequency-info                        # governor should be 'performance'
+cat /sys/devices/system/cpu/cpu2/cpufreq/scaling_governor
+cpupower idle-info                             # C-states
+turbostat --interval 1                         # actual frequency, C-state residency
+Healthy: your DPDK threads are the only ones on the isolated cores, the Local timer interrupts (LOC) counts for those cores barely move under nohz_full, and the governor is performance.
+Stray work check: watch -n1 "grep -E 'LOC|RES|CAL|TLB' /proc/interrupts" and look at your isolated cores' columns.
+Context switches: perf stat -e context-switches,cpu-migrations -p <pid> -- sleep 10 should show near zero for worker threads.
+Jitter test: cyclictest -a 2 -t1 -p95 on an isolated core.
+4. IOMMU and VFIO
+bash
+cat /proc/cmdline | tr ' ' '\n' | grep -i iommu    # intel_iommu=on / amd_iommu=on / iommu=pt
+dmesg | grep -i -E 'DMAR|IOMMU|AMD-Vi|vfio'        # "IOMMU enabled" / "DMAR: IOMMU enabled"
+ls /sys/class/iommu/                               # empty = no IOMMU active
+ls /sys/kernel/iommu_groups/                       # empty = no IOMMU groups
+readlink /sys/bus/pci/devices/<BDF>/iommu_group    # which group your NIC is in
+ls /sys/kernel/iommu_groups/<N>/devices/           # who else shares it
+ls /sys/firmware/acpi/tables/ | grep -E 'DMAR|IVRS'   # firmware exposes VT-d (Intel) / AMD-Vi tables
+
+lsmod | grep vfio
+ls -l /dev/vfio/ /dev/iommu 2>/dev/null            # group mode vs cdev mode nodes
+cat /sys/module/vfio/parameters/enable_unsafe_noiommu_mode
+cat /sys/module/vfio_iommu_type1/parameters/dma_entry_limit
+ulimit -l                                          # memlock for the shell
+prlimit --pid <pid> --memlock                      # memlock for the running app
+grep -E 'VFIO|IOMMU|UIO' /boot/config-$(uname -r)  # kernel support; CONFIG_VFIO_NOIOMMU for no-IOMMU mode
+mokutil --sb-state                                 # Secure Boot (can block UIO modules)
+Healthy: dmesg shows the IOMMU enabled, /sys/kernel/iommu_groups/ is populated, and /dev/vfio/<group> exists for your NIC once it's bound.
+Error -22 from vfio-pci: the IOMMU is usually not enabled, so check the BIOS first, then the kernel command line.
+5. NIC, PCIe and driver binding
+bash
+./usertools/dpdk-devbind.py --status-dev net       # who owns each NIC
+lspci -nn | grep -i eth
+lspci -s <BDF> -vv | grep -E 'LnkCap|LnkSta|MaxPayload|MaxReadReq|Kernel driver'
+ls -l /sys/bus/pci/devices/<BDF>/driver            # current driver symlink
+ethtool -i <ifname>                                # driver, firmware (while on kernel driver)
+ethtool -l <ifname>                                # channel (queue) counts
+ethtool -x <ifname>                                # RSS table and key
+dmesg | grep -i <driver>                           # probe errors
+cat /sys/bus/pci/devices/<PF>/sriov_totalvfs /sys/bus/pci/devices/<PF>/sriov_numvfs
+Healthy: LnkSta shows the speed and width you expect (for example 8GT/s x8 on Gen3 x8). A downgraded link silently caps throughput.
+Once bound to vfio-pci, the interface disappears from ip link. That is normal.
+6. The DPDK process itself
+
+Turn up logging:
+
+bash
+dpdk-testpmd --log-level=lib.eal:debug -l 2-4 -a <BDF> -- -i
+# per-driver logs use their own type names, e.g. --log-level=pmd.net.i40e.driver:debug
+
+EAL startup output tells you which hugepages it mapped, which sockets, IOVA mode, and which devices probed.
+
+testpmd (interactive):
+
+show port info 0            # link, queues, offloads, RSS hash functions, socket
+show port summary all
+show port stats all
+show port xstats 0          # per-queue and driver counters
+show port 0 rss-hash
+show config fwd             # which cores forward which ports and queues
+show config rxtx
+
+Telemetry (works with a running app):
+
+bash
+./usertools/dpdk-telemetry.py
+--> /ethdev/list
+--> /ethdev/stats,0
+--> /ethdev/xstats,0
+--> /eal/mempool_list
+--> /eal/mempool_info,<name>
+--> /eal/heap_list
+--> /help
+
+Other DPDK tools: dpdk-proc-info (secondary process, stats and memory info), dpdk-dumpcap (packet capture), dpdk-hugepages.py, dpdk-devbind.py.
+
+Where the app's memory landed:
+
+bash
+numastat -p <pid>
+grep huge /proc/<pid>/numa_maps | head
+
+Where cycles go:
+
+bash
+perf top -C 2
+perf stat -C 2 -e cycles,instructions,cache-misses,dTLB-load-misses -- sleep 10
+perf record -C 2 -g -- sleep 10 && perf report
+7. Other system settings worth checking
+bash
+uname -r
+cat /proc/sys/kernel/numa_balancing                  # usually should be 0 for dataplane hosts
+cat /sys/kernel/mm/transparent_hugepage/enabled      # THP is separate from DPDK hugepages
+cat /proc/sys/kernel/nmi_watchdog                    # often disabled on isolated cores
+tuned-adm active                                     # e.g. cpu-partitioning profile
+dmidecode -t memory | grep -E 'Locator|Size|Speed'   # one DIMM per channel, populated evenly
+dmesg -T | tail -50
+One-shot health script
+bash
+#!/bin/bash
+BDF=${1:?usage: $0 <pci-bdf>}
+echo "== cmdline =="; cat /proc/cmdline
+echo "== isolated / nohz_full =="; cat /sys/devices/system/cpu/isolated /sys/devices/system/cpu/nohz_full
+echo "== hugepages =="; grep -i huge /proc/meminfo; mount | grep hugetlbfs
+echo "== NUMA =="; numactl -H | head -20; cat /sys/bus/pci/devices/$BDF/numa_node
+echo "== IOMMU =="; dmesg | grep -i -E 'DMAR|IOMMU|AMD-Vi' | head; ls /sys/kernel/iommu_groups | wc -l
+echo "== VFIO =="; lsmod | grep vfio; ls -l /dev/vfio/ 2>/dev/null
+echo "== NIC =="; ./usertools/dpdk-devbind.py --status-dev net | grep -i $BDF
+lspci -s $BDF -vv | grep -E 'LnkCap|LnkSta'
+echo "== governor =="; cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor | sort | uniq -c
+Fast triage: symptom to first check
+App can't find or map memory: hugepage free count on the right node, mount path, stale files under /var/run/dpdk/.
+NIC not probed: dpdk-devbind.py --status, then dmesg.
+vfio bind fails: IOMMU enabled in BIOS, iommu_groups populated, group sibling devices bound or unbound.
+Low Mpps: NIC NUMA node vs core socket, LnkSta width and speed, governor and C-states, numastat misses, and whether all queues are actually polled.
+Drops: show port xstats for imissed (RX ring), rx_nombuf (mempool empty) and per-queue counts.
+Latency spikes: interrupts and non-DPDK threads on isolated cores, SMT siblings busy, power states.
